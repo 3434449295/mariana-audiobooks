@@ -11,6 +11,32 @@
 
 ## 第一部分 制作有声书
 
+### 我用什么配音
+
+我用文字转语音（TTS）制作有声书，没有请真人配音演员。
+
+| 用途 | 声音和工具 |
+| --- | --- |
+| 旁白 | 用免费的 Python 包 `edge-tts` 调用微软在线语音云健（`zh-CN-YunjianNeural`）。音调固定 `-7Hz`，语速按段落微调，约 `-10%` 到 `+5%`。 |
+| 主要角色 | 在本机运行阿里开源模型 `Qwen3-TTS-12Hz-0.6B-Base`。用短录音和逐字对应的文本克隆声音。每个角色固定一种声音，需要时按情绪换用同一声音的不同录音。 |
+| 部分配角（路人、小贩等） | 微软在线语音：云希（Yunxi）、晓伊（Xiaoyi）、云扬（Yunyang）、云夏（Yunxia）、晓晓（Xiaoxiao）。 |
+| 混音和音效 | 用 Python（NumPy、SciPy、SoundFile）和 FFmpeg 混音，音效用实录样本和合成音效。 |
+| 错读检查 | 用 `sherpa-onnx` 在本机运行 Paraformer 语音识别，再比对拼音。 |
+
+我的本机环境是 Python 3.12、`qwen-tts 0.1.1`、`torch 2.10.0`（CUDA 12.8），显卡是笔记本版 RTX 3070 Ti（8 GB）。在下方脚本的 `VOICES` 里，角色配置写成 `"小满": ("qwen", "ref/小满.wav", "参考录音里说的原话")`。
+
+### 完整制作流程
+
+1. **取一章。** 去掉注释，先读前后情节和人物描写，再分配台词。
+2. **标台本。** 区分旁白、内心独白和说出口的对白，逐句标明角色、情绪和意图。去掉标记后，按顺序拼回去必须和清理后的原文一字不差。平静、紧张、低语、自嘲、愤怒、疼痛等标记是给我自己看的，Base 模型不懂表演提示。我靠挑选参考音、调节采样温度（约 0.57–0.81）、改标点、拆句、调停顿和音量，再从多次合成中挑选合适的读法。
+3. **逐句合成。** 旁白和部分配角在线合成，主要角色在本机合成，统一用 24 kHz，逐句缓存。角色的长台词按标点拆开，每段最长约 40–50 字。
+4. **检查角色台词。** 每句都自动识别，与台本比对拼音。对不上就换随机种子重做，每句最多尝试 3 次。
+5. **混音。** 裁掉首尾静音，做 65 Hz 高通滤波，拉齐音量。句间留 0.16–0.32 秒，章名后留 0.8 秒。对白加轻微的早期反射声，内心独白保留干声。音效对准动作词，音量低于对白。
+6. **复查成品。** 整体响度调到 −18 LUFS，真峰值上限设为 −2 dB。再识别一次混音成品，对照台本，重点复查标出的疑点。识别会误报，也听不出语气好坏，不能代替耳听。
+7. **导出上传。** 制作 64 kbps、24 kHz 的 MP3 试听版，上传后核对章名，确认能正常播放。
+
+下面的脚本是简化版，只做逐句配音、拼接和响度处理，不含音效、早期反射或语音识别。
+
 ### 1. 准备文本
 
 只选自己有权公开发布的文字。删掉广告、作者附注、脚注和注释标记，按场景或段落分集。每集一个 UTF-8 编码的 `.txt` 文件，建议读完约 5–15 分钟，书馆上限是 20 分钟。
@@ -26,7 +52,7 @@ py -3.12 -m venv .venv
 
 这两步只需做一次。下面直接调用虚拟环境里的 Python，不用激活环境，也不用改执行策略。`imageio-ffmpeg` 自带 FFmpeg，不必另装。
 
-**合成需要联网。** `edge-tts` 会把待朗读的文字发给微软的在线服务。不要输入私密内容，发布前请核对服务条款，确认允许你的用途。
+**使用微软语音需要联网。** `edge-tts` 会把待朗读的文字发给微软的在线服务。不要输入私密内容，发布前请核对服务条款，确认允许你的用途。
 
 ### 3. 写台本
 
@@ -41,11 +67,14 @@ py -3.12 -m venv .venv
 
 ### 4. 合成一集
 
-把下面整段代码复制到记事本，另存为 `make_book.py`，文件类型选「所有文件」，编码选 UTF-8。和 `011.txt` 放在一起，确认文件名末尾没有多出 `.txt`。换角色时，先改 `VOICES`，每行依次是角色名、声音、语速和音调。
+把下面整段代码复制到记事本，另存为 `make_book.py`，文件类型选「所有文件」，编码选 UTF-8。和 `011.txt` 放在一起，确认文件名末尾没有多出 `.txt`。
+
+`VOICES` 默认全用微软在线语音，不需要显卡。每个角色对应一个元组：`("edge", 声音, 语速, 音调)`。要让部分角色改用本机配音，见第 6 节。
 
 ```python
 import asyncio
 import hashlib
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -55,15 +84,22 @@ import edge_tts
 import imageio_ffmpeg
 
 VOICES = {
-    "旁白": ("zh-CN-YunjianNeural", "-5%", "+0Hz"),
-    "小满": ("zh-CN-XiaoxiaoNeural", "+0%", "+2Hz"),
-    "阿远": ("zh-CN-YunxiNeural", "+0%", "+0Hz"),
+    "旁白": ("edge", "zh-CN-YunjianNeural", "-5%", "-7Hz"),
+    "小满": ("edge", "zh-CN-XiaoxiaoNeural", "+0%", "+2Hz"),
+    "阿远": ("edge", "zh-CN-YunxiNeural", "+0%", "+0Hz"),
+    # 替换上面的同名配置，不要同时保留两行：
+    # "小满": ("qwen", "ref/小满.wav", "参考录音里说的原话"),
 }
+MODEL = os.getenv("QWEN_MODEL", "Qwen/Qwen3-TTS-12Hz-0.6B-Base")
+OPTIONS = dict(language="Chinese", non_streaming_mode=True, temperature=0.66, top_p=0.88)
+model = None
+prompts = {}
 FFMPEG = [imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-xerror", "-y"]
 
 
 def read_lines(path):
     rows = []
+    hashes = {}
     for n, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
         line = line.strip()
         if not line or line.startswith("#"):
@@ -74,26 +110,66 @@ def read_lines(path):
         role, text = fields
         if role not in VOICES:
             sys.exit(f"第 {n} 行：未知角色「{role}」，请检查 VOICES。")
-        rows.append((n, *VOICES[role], text))
+        engine, *args = VOICES[role]
+        if engine == "qwen":
+            ref, transcript = args
+            if not Path(ref).is_file():
+                sys.exit(f"第 {n} 行：找不到「{role}」的参考录音：{ref}")
+            if not transcript.strip():
+                sys.exit(f"第 {n} 行：「{role}」的参考录音原文不能为空。")
+            if role not in hashes:
+                hashes[role] = hashlib.sha256(Path(ref).read_bytes()).hexdigest()
+        elif engine != "edge":
+            sys.exit(f"第 {n} 行：未知配音引擎「{engine}」。")
+        rows.append((n, role, text, hashes.get(role)))
     if not rows:
         sys.exit("台本里没有可朗读的台词。")
     return rows
 
 
-async def segment(cache, n, voice, rate, pitch, text):
-    key = "\0".join((voice, rate, pitch, text)).encode()
-    saved = cache / (hashlib.sha256(key).hexdigest() + ".pcm")
+def clone(role, text, audio, seed, options):
+    global model
+    import soundfile as sf
+    import torch
+    from qwen_tts import Qwen3TTSModel
+
+    if model is None:
+        gpu = torch.cuda.is_available()
+        model = Qwen3TTSModel.from_pretrained(
+            MODEL, device_map="cuda" if gpu else "cpu",
+            dtype=torch.bfloat16 if gpu else torch.float32, attn_implementation="sdpa")
+    if role not in prompts:
+        _, ref, transcript = VOICES[role]
+        prompts[role] = model.create_voice_clone_prompt(
+            ref_audio=ref, ref_text=transcript, x_vector_only_mode=False)
+    torch.manual_seed(seed)
+    waves, sr = model.generate_voice_clone(text=text, voice_clone_prompt=prompts[role], **options)
+    sf.write(audio, waves[0], sr)
+
+
+async def segment(cache, n, role, text, ref_hash):
+    engine, *args = VOICES[role]
+    settings = (engine, args, text)
+    if engine == "qwen":
+        options = dict(OPTIONS, max_new_tokens=len(text) * 5 + 40)
+        settings += (MODEL, ref_hash, options, "sdpa", "x_vector_only=False")
+    key = hashlib.sha256(repr(settings).encode()).hexdigest()
+    saved = cache / (key + ".pcm")
     if saved.exists():
         print(f"第 {n} 行：复用缓存")
         return saved.read_bytes()
     print(f"第 {n} 行：合成")
     with TemporaryDirectory(dir=cache) as folder:
-        audio = Path(folder) / "line.mp3"
+        audio = Path(folder) / ("line.mp3" if engine == "edge" else "line.wav")
         raw = Path(folder) / "line.pcm"
         for attempt in range(4):
             try:
-                talk = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch)
-                await talk.save(str(audio))
+                if engine == "edge":
+                    voice, rate, pitch = args
+                    talk = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch)
+                    await talk.save(str(audio))
+                else:
+                    clone(role, text, audio, int(key[:8], 16), options)
                 subprocess.run(FFMPEG + ["-i", audio, "-ar", "24000", "-ac", "1",
                                           "-f", "s16le", raw], check=True)
                 if not raw.stat().st_size:
@@ -149,7 +225,7 @@ if __name__ == "__main__":
 
 看到「完成」后，双击同一文件夹里的 MP3 试听。脚本在句间加短暂停顿，把整体响度调到约 −18 LUFS，输出 24 kHz、单声道、64 kbps 的 MP3。成功后才替换同名文件，想保留旧版就换个输出名。
 
-改完台本再运行同一条命令。`.book-cache` 保存逐句音频，只有台词、声音、语速或音调变了才需要重新合成。断网时先恢复连接，再运行即可。换集时记得同时改输入和输出文件名。
+改完台本再运行同一条命令。`.book-cache` 保存逐句音频，台词和配音设置相同就能复用；更换参考录音或修改对应原文会重新合成。断网时先恢复连接，再运行即可。换集时记得同时改输入和输出文件名。
 
 ### 5. 让它更好听
 
@@ -158,11 +234,20 @@ if __name__ == "__main__":
 - 多音字或人名读错时，只在朗读台本里换成同音字。用标点、拆句调整停顿，不要把整集成品统一加速赶时长。
 - 配乐和音效可省略。使用时先确认授权，音量压在对白之下。
 
-### 6. 进阶（可选）
+### 6. 用 Qwen3-TTS 给角色配音
 
-书馆已有的有声剧用 `edge-tts` 读旁白，角色对白则在本机运行 `Qwen3-TTS-12Hz-0.6B-Base` 合成（24 kHz，建议使用 NVIDIA 显卡）。克隆声音需要一小段参考录音和逐字准确的对应文本，**只克隆已获许可的声音**。
+建议用 NVIDIA 显卡。CPU 也能运行，但速度慢。在第 2 节的同一个虚拟环境里安装：
 
-制作时逐句缓存音频，在时间线上放置音效，再把语音识别结果和台本对照，找出可能的错读。识别分数不能代替亲耳试听。
+```powershell
+.\.venv\Scripts\python.exe -m pip install torch==2.10.0 torchaudio==2.10.0 --index-url https://download.pytorch.org/whl/cu128
+.\.venv\Scripts\python.exe -m pip install qwen-tts==0.1.1
+```
+
+**只能使用自己的声音，或已获得明确许可、允许你克隆并公开发布的声音。** 准备一段 5–10 秒、干净的单人 WAV 录音，逐字写下录音里的原话。
+
+以小满为例，在制作文件夹里新建 `ref` 文件夹，把录音保存为 `小满.wav`。在 `VOICES` 中删掉小满的 `edge` 配置，取消示例中 `qwen` 那行的注释，把第三项换成录音原文，不是要合成的新台词。
+
+再运行第 4 节的同一条合成命令。首次使用 Qwen 时会从 Hugging Face 下载约 2.5 GB 的模型。
 
 ### 7. 上传前自查
 
